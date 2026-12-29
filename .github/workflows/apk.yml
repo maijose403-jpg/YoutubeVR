@@ -1,0 +1,249 @@
+name: youtubeVR APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Crear el proyecto
+        run: |
+          mkdir -p "$(dirname "app/build.gradle")"
+          cat > "app/build.gradle" <<'FIN_ARCHIVO'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.youtubevr'
+            compileSdk 34
+            defaultConfig { applicationId 'com.youtubevr'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          FIN_ARCHIVO
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > "app/src/main/AndroidManifest.xml" <<'FIN_ARCHIVO'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="youtubeVR" android:icon="@drawable/icon" android:hardwareAccelerated="true">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape"
+                android:configChanges="orientation|screenSize|keyboardHidden"
+                android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          FIN_ARCHIVO
+          mkdir -p "$(dirname "app/src/main/assets/hands.html")"
+          cat > "app/src/main/assets/hands.html" <<'FIN_ARCHIVO'
+          <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>body{margin:0;overflow:hidden;background:transparent}canvas{position:fixed;inset:0;width:100vw;height:100vh}
+          p{position:fixed;bottom:4px;width:100%;text-align:center;color:#fff;font:14px sans-serif}</style>
+          <canvas id="c"></canvas><p id="m">Cargando manos…</p>
+          <script type="module">
+          import {HandLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+          const v=document.createElement('video'); v.muted=true; v.playsInline=true;
+          const g=c.getContext('2d'), s=Object.assign(document.createElement('canvas'),{width:64,height:48}).getContext('2d',{willReadFrequently:true});
+          let prev, pinch=null, palm=0;
+          // "Giroscopio" por cámara: mide cuánto se corrió la imagen entre dos cuadros.
+          function motion(){
+            s.drawImage(v,0,0,64,48); const d=s.getImageData(0,0,64,48).data, a=new Float32Array(3072);
+            for(let i=0;i<3072;i++)a[i]=d[i*4+1];
+            if(prev){ let best=1e12,bx=0,by=0,zero=0;
+              for(let y=-4;y<=4;y++)for(let x=-6;x<=6;x++){ let e=0;
+                for(let j=6;j<42;j+=2)for(let i=8;i<56;i+=2)e+=Math.abs(a[j*64+i]-prev[(j-y)*64+i-x]);
+                if(!x&&!y)zero=e; if(e<best){best=e;bx=x;by=y;} }
+              if((bx||by)&&best<zero*.85)App.look(bx,by);
+            }
+            prev=a;
+          }
+          // Pellizco + deslizar. Si la mano se frena antes de soltar, no salta.
+          function gesture(h,t){
+            const d=(a,b)=>Math.hypot(h[a].x-h[b].x,(h[a].y-h[b].y)*.75);
+            const r=d(4,8)/d(0,9), x=(h[4].x+h[8].x)/2, y=(h[4].y+h[8].y)/2;
+            if(!pinch && r<.3) pinch={y0:y,trail:[]};
+            if(pinch){
+              pinch.trail.push({t,y}); pinch.trail=pinch.trail.filter(p=>t-p.t<180);
+              if(r>.45){ release(); }
+            }
+            return [x,y];
+          }
+          function release(){
+            if(!pinch)return; const a=pinch.trail[0], b=pinch.trail.at(-1);
+            const total=b.y-pinch.y0, speed=(b.y-a.y)/Math.max(1,b.t-a.t)*1000;
+            if(Math.abs(total)>.12 && Math.abs(speed)>.45 && speed*total>0){ App.swipe(total<0?1:-1); m.textContent=total<0?'Siguiente':'Anterior'; }
+            else m.textContent='Frenaste: no salta';
+            pinch=null;
+          }
+          try{
+            v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:640,height:480}});
+            await v.play();
+            const files=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+            const hl=await HandLandmarker.createFromOptions(files,{runningMode:'VIDEO',numHands:1,
+              baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"}});
+            m.textContent='Junta pulgar e índice y desliza';
+            let lost=0, still=0;
+            (function loop(){
+              requestAnimationFrame(loop);
+              const t=performance.now(); if(t-palm<50)return; palm=t;
+              const h=hl.detectForVideo(v,t).landmarks[0];
+              c.width=innerWidth; c.height=innerHeight;
+              if(h){ lost=0; prev=null; gesture(h,t);
+                for(const i of [4,8]) for(const eye of [0,.5]){
+                  g.fillStyle=pinch?'#3f8':'#fff'; g.beginPath();
+                  g.arc((eye+h[i].x/2)*c.width,h[i].y*c.height,6,0,7); g.fill(); }
+              } else { if(++lost>4)pinch=null; motion(); }
+            })();
+          }catch(e){ m.textContent='Error de cámara o internet: '+e.message; }
+          </script>
+          FIN_ARCHIVO
+          mkdir -p "$(dirname "app/src/main/java/com/youtubevr/MainActivity.java")"
+          cat > "app/src/main/java/com/youtubevr/MainActivity.java" <<'FIN_ARCHIVO'
+          package com.youtubevr;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.graphics.Canvas;
+          import android.os.*;
+          import android.view.*;
+          import android.webkit.*;
+          import android.widget.FrameLayout;
+
+          public class MainActivity extends Activity {
+            WebView yt, hands; Stereo stereo; boolean vr = true; float px, py;
+
+            /** Dibuja la pantalla flotante dos veces, una por ojo. */
+            class Stereo extends FrameLayout {
+              Stereo(Context c) { super(c); setWillNotDraw(false); }
+              @Override protected void onMeasure(int w, int h) {
+                super.onMeasure(w, h);
+                int W = getMeasuredWidth(), H = getMeasuredHeight();
+                yt.measure(MeasureSpec.makeMeasureSpec(vr ? W * 2 / 5 : W, MeasureSpec.EXACTLY),
+                           MeasureSpec.makeMeasureSpec(vr ? H * 4 / 5 : H, MeasureSpec.EXACTLY));
+              }
+              @Override protected void onLayout(boolean b, int l, int t, int r, int bt) {
+                int w = yt.getMeasuredWidth(), h = yt.getMeasuredHeight();
+                int x = (getWidth() - w) / 2, y = (getHeight() - h) / 2;
+                yt.layout(x, y, x + w, y + h);
+              }
+              @Override protected void dispatchDraw(Canvas c) {
+                c.drawColor(0xFF05060A);
+                if (!vr) { super.dispatchDraw(c); return; }
+                int half = getWidth() / 2;
+                for (int eye = 0; eye < 2; eye++) {
+                  c.save();
+                  c.clipRect(eye * half, 0, (eye + 1) * half, getHeight());
+                  c.translate((eye == 0 ? -half / 2f : half / 2f) + px, py);
+                  drawChild(c, yt, getDrawingTime());
+                  c.restore();
+                }
+                postInvalidateOnAnimation();
+              }
+            }
+
+            class Bridge {
+              @JavascriptInterface public void swipe(int dir) { runOnUiThread(() -> doSwipe(dir)); }
+              @JavascriptInterface public void look(float dx, float dy) {
+                runOnUiThread(() -> {
+                  float mx = stereo.getWidth() * .2f, my = stereo.getHeight() * .3f;
+                  px = Math.max(-mx, Math.min(mx, px + dx * stereo.getWidth() / 128f));
+                  py = Math.max(-my, Math.min(my, py + dy * stereo.getHeight() / 48f));
+                  stereo.invalidate();
+                });
+              }
+              @JavascriptInterface public void center() { runOnUiThread(() -> { px = py = 0; }); }
+            }
+
+            void doSwipe(int dir) {
+              float x = yt.getWidth() / 2f, from = yt.getHeight() * (dir > 0 ? .8f : .2f), to = yt.getHeight() - from;
+              long t0 = SystemClock.uptimeMillis();
+              Handler h = new Handler(Looper.getMainLooper());
+              for (int i = 0; i <= 9; i++) {
+                final int n = i;
+                h.postDelayed(() -> {
+                  int action = n == 0 ? MotionEvent.ACTION_DOWN : n == 9 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+                  MotionEvent e = MotionEvent.obtain(t0, SystemClock.uptimeMillis(), action, x, from + (to - from) * Math.min(n, 8) / 8f, 0);
+                  yt.dispatchTouchEvent(e); e.recycle();
+                }, i * 16L);
+              }
+            }
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) start();
+              else requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+            }
+            @Override public void onRequestPermissionsResult(int c, String[] p, int[] r) { start(); }
+
+            void start() {
+              if (yt != null) return;
+              FrameLayout root = new FrameLayout(this);
+              yt = new WebView(this);
+              yt.getSettings().setJavaScriptEnabled(true);
+              yt.getSettings().setDomStorageEnabled(true);
+              yt.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              yt.setWebViewClient(new WebViewClient());
+              yt.loadUrl("https://m.youtube.com/shorts");
+              stereo = new Stereo(this);
+              stereo.addView(yt);
+
+              hands = new WebView(this) {
+                @Override public boolean dispatchTouchEvent(MotionEvent e) { return false; }
+              };
+              hands.setBackgroundColor(0);
+              hands.getSettings().setJavaScriptEnabled(true);
+              hands.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              hands.addJavascriptInterface(new Bridge(), "App");
+              hands.setWebChromeClient(new WebChromeClient() {
+                @Override public void onPermissionRequest(PermissionRequest q) { q.grant(q.getResources()); }
+              });
+              try (java.io.InputStream in = getAssets().open("hands.html")) {
+                java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096]; int n;
+                while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                hands.loadDataWithBaseURL("https://youtubevr.local/", o.toString("UTF-8"), "text/html", "utf-8", null);
+              } catch (java.io.IOException e) { throw new RuntimeException(e); }
+              root.addView(stereo);
+              root.addView(hands);
+              setContentView(root);
+            }
+
+            /** Subir volumen: alterna VR / pantalla normal (para iniciar sesión o aceptar avisos). */
+            @Override public boolean onKeyDown(int k, KeyEvent e) {
+              if (k == KeyEvent.KEYCODE_VOLUME_UP && yt != null) {
+                vr = !vr; px = py = 0;
+                hands.setVisibility(vr ? View.VISIBLE : View.INVISIBLE);
+                stereo.requestLayout(); stereo.invalidate();
+                return true;
+              }
+              return super.onKeyDown(k, e);
+            }
+          }
+          FIN_ARCHIVO
+          mkdir -p "$(dirname "app/src/main/res/drawable/icon.xml")"
+          cat > "app/src/main/res/drawable/icon.xml" <<'FIN_ARCHIVO'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#E62117" android:pathData="M0,0h108v108H0z"/>
+            <path android:fillColor="#C49A6C" android:pathData="M14,34h80v42H65l-6,-11h-10l-6,11H14z"/>
+            <path android:fillColor="#A87F52" android:pathData="M14,34l7,-8h66l7,8z"/>
+            <path android:fillColor="#222222" android:pathData="M22,52a11,11 0 1,0 22,0a11,11 0 1,0 -22,0M64,52a11,11 0 1,0 22,0a11,11 0 1,0 -22,0"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M30,47l8,5l-8,5zM72,47l8,5l-8,5z"/>
+          </vector>
+          FIN_ARCHIVO
+          mkdir -p "$(dirname "build.gradle")"
+          cat > "build.gradle" <<'FIN_ARCHIVO'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          FIN_ARCHIVO
+          mkdir -p "$(dirname "settings.gradle")"
+          cat > "settings.gradle" <<'FIN_ARCHIVO'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FIN_ARCHIVO
+      - name: Compilar
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: youtubeVR, path: app/build/outputs/apk/debug/*.apk }
